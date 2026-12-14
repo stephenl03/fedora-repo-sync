@@ -1,92 +1,67 @@
-import os
-import re
+import json
+import logging
 import shutil
 import subprocess
-import urllib.request
-import logging
+from pathlib import Path
+from urllib.request import urlopen
 
-# URL for the Fedora Server downloads page
-RELEASES_URL = "https://www.fedoraproject.org/en/server/download/"
-
-# The remote mirror to rsync from
+RELEASES_URL = "https://fedoraproject.org/releases.json"
 MIRROR = "mirror.rackspace.com"
+REPO_MIRROR_PATH = Path("/mnt/storage-x/repo_mirror/fedora")
 
-# Local path for the repo mirror
-REPO_MIRROR_PATH = "/mnt/storage-x/repo_mirror/fedora/"
-
-# Regex pattern to match Fedora Server release numbers
-RELEASE_PATTERN = f"Fedora Server ([0-9]+)"
-
-# Set up logging
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s: %(message)s")
 logger = logging.getLogger(__name__)
 
 
-def sync_path(path, source, excludes=None):
-    if not os.path.exists(path):
-        logger.info(f"{path=} does not exist, creating...")
-        os.makedirs(path)
-    logger.info(f"Cloning {source} to {path}")
-    command = [
-        "rsync",
-        "-amH",
-        "--timeout=300",
+def latest_release() -> int:
+    with urlopen(RELEASES_URL, timeout=30) as response:
+        releases = json.load(response)
+
+    versions = [
+        int(item["version"])
+        for item in releases
+        if item["variant"] == "Server"
+        and item["arch"] == "x86_64"
+        and item["version"].isdecimal()
     ]
-    if excludes:
-        for ex in excludes:
-            command.append(f"--exclude={ex}")
-    command.extend(
+    if not versions:
+        raise ValueError("No stable x86_64 Fedora Server release found")
+    return max(versions)
+
+
+def sync_path(root: Path, source: str, excludes: tuple[str, ...]) -> None:
+    destination = root / source
+    destination.mkdir(parents=True, exist_ok=True)
+    logger.info("Syncing %s to %s", source, destination)
+    subprocess.run(
         [
+            "rsync",
+            "-amH",
+            "--timeout=300",
+            *(f"--exclude={name}" for name in excludes),
             f"rsync://{MIRROR}/fedora/linux/{source}",
-            path,
-        ]
+            destination,
+        ],
+        check=True,
     )
-    try:
-        subprocess.run(command, check=True)
-    except subprocess.CalledProcessError as e:
-        logger.error(f"Error occurred while syncing {source} to {path}: {e}")
 
 
-try:
-    # Get the latest Fedora Server release number from the website
-    with urllib.request.urlopen(RELEASES_URL) as response:
-        html = response.read().decode("utf-8")
-        match = re.search(RELEASE_PATTERN, html)
-        latest_release = int(match.group(1))
+def sync_repository(root: Path) -> None:
+    newest = latest_release()
+    # Intentionally stay one release behind Fedora.
+    for release in (newest - 1, newest - 2):
+        sync_path(root, f"releases/{release}/Everything/x86_64/os/", ("debug",))
+        sync_path(root, f"updates/{release}/Everything/x86_64/", ("drpms", "debug"))
 
-    # Calculate the paths for the latest release and the previous release
-    # I don't want the absolute latest, so I will use `latest - 1` for my latest
-    latest_release = latest_release - 1
-    prev_release = latest_release - 1
-    logger.info(f"Latest release: {latest_release}")
+    # Only retire the old mirror once every transfer has succeeded.
+    for tree in ("releases", "updates"):
+        location = root / tree / str(newest - 3)
+        if location.exists():
+            shutil.rmtree(location)
+            logger.info("Removed %s", location)
 
-    repos = {
-        "latest_release": latest_release,
-        "prev_release": prev_release,
-    }
 
-    # Sync the updates for the latest two releases
-    for _, release in repos.items():
-        sync_path(
-            path=os.path.join(REPO_MIRROR_PATH, f"releases/{release}/Everything/x86_64/os/"),
-            source=f"releases/{release}/Everything/x86_64/os/",
-            excludes=["debug"],
-        )
-        sync_path(
-            path=os.path.join(REPO_MIRROR_PATH, f"updates/{release}/Everything/x86_64/"),
-            source=f"updates/{release}/Everything/x86_64/",
-            excludes=["drpms", "debug"],
-        )
-
-    # Remove the synced release and updates for the oldest synced release if there are more than two releases
-    oldest_synced = latest_release - 2
-    if oldest_synced >= 0:
-        oldest_release_path = os.path.join(REPO_MIRROR_PATH, f"releases/{oldest_synced}")
-        oldest_updates_path = os.path.join(REPO_MIRROR_PATH, f"updates/{oldest_synced}")
-        for location in [oldest_release_path, oldest_updates_path]:
-            if os.path.exists(location):
-                shutil.rmtree(location)
-                logger.info(f"Removed {location}")
-
-except Exception as e:
-    logger.exception(f"Error occurred: {e}")
+if __name__ == "__main__":
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s: %(message)s"
+    )
+    sync_repository(REPO_MIRROR_PATH)

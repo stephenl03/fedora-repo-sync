@@ -40,6 +40,13 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v3
 
+      - uses: actions/setup-python@v6
+        with:
+          python-version-file: .python-version
+
+      - name: Test repository sync
+        run: python -m unittest -v
+
       # Install the cosign tool except on PR
       # https://github.com/sigstore/cosign-installer
       - name: Install cosign
